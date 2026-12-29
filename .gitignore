@@ -1,0 +1,30 @@
+# Local secrets, TLS certificates, pairing tokens & APK signing keystores
+pico_config/
+.env
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Python virtual environments & caches
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Captured datasets, batches & large model weights
+batches/
+weights/
+*.engine
+*.onnx
+*.zip
+*.mkv
+*.mp4
+*.log
+
+# Backups & OS noise
+*.orig
+*.bak
+.DS_Store
+Thumbs.db
