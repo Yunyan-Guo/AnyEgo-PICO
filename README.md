@@ -21,7 +21,7 @@
 - **PICO 4 Ultra Wireless Preview & Headset Control**:
   - Hardware-accelerated low-latency `h264_nvenc` (with automatic `libx264` fallback) over TLS with certificate pinning and 256-bit token authentication.
   - **Zero-Occlusion Top HUD Bar**: Patched OpenXR HUD layout (`uv.y = 0.01~0.15`) paired with a reserved top header bar so the status overlay never blocks the camera view.
-  - **Live Task & Progress HUD**: Displays current task name, deduplicated collected clip count, recording timer, and button hints.
+  - **Live Task & Progress HUD**: Displays current task name, deduplicated valid clip count (automatically excluding clips that failed background board/SLAM verification and popping up an in-headset failure alert when a new failure occurs), recording timer, and button hints.
   - **Save / Discard Button Workflow**:
     - Standby → **Volume +**: Start recording (1.0 s anti-bounce guard).
     - Recording → **Volume +**: Stop and save (`summary.json` written atomically).

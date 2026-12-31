@@ -213,7 +213,7 @@ echo "  磁盘剩余空间    : $FREE_GB"
 echo "================================================================"
 
 # 3. 启动前台通用相机采集 + PICO 无线预览
-CAP_ARGS=(--backend "$BACKEND" --output "$RAW_ROOT/$TASK" --batch "$BATCH" --task "$TASK" --upload-dir "$OUT_ROOT/upload/$TASK" --fps "$FPS")
+CAP_ARGS=(--backend "$BACKEND" --output "$RAW_ROOT/$TASK" --batch "$BATCH" --task "$TASK" --upload-dir "$OUT_ROOT/upload/$TASK" --progress-file "$OUT_ROOT/progress.json" --fps "$FPS")
 if [ "$BACKEND" = "realsense" ] || [ "$USE_DAEMON" = "1" ]; then
   CAP_ARGS+=(--ir --ir-streams 1 2)
 fi
