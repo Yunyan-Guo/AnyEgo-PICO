@@ -162,10 +162,9 @@ class LivePipeline:
 
     def _write_state(self):
         with self.lock:
-            rows = [self.records[k] for k in sorted(self.records)]
+            rows = [self.records[k] for k in sorted(self.records) if self.records[k].get("status") != "failed"]
             succeeded = [r for r in rows if r.get("status") == "ok"]
-            failed = [r for r in rows if r.get("status") == "failed"]
-            running = [r for r in rows if r.get("status") not in ("ok", "failed")]
+            running = [r for r in rows if r.get("status") != "ok"]
 
             io.write(
                 self.out / "progress.json",
@@ -174,7 +173,6 @@ class LivePipeline:
                     updated=now_iso(),
                     total=len(rows),
                     succeeded=len(succeeded),
-                    failed=len(failed),
                     running=len(running),
                     clips=rows,
                 ),
@@ -205,17 +203,22 @@ class LivePipeline:
                 encoding="utf-8",
             )
 
-    def _mark_failed(self, clip_key: str, job_dir: Path, exc: Exception):
-        job_dir.mkdir(parents=True, exist_ok=True)
-        (job_dir / "error.log").write_text(traceback.format_exc(), encoding="utf-8")
+    def _mark_failed(self, clip_key: str, src: Path, job_dir: Path, archive: Path, exc: Exception):
+        # Treat failed clips as if they never happened: purge all artifacts and records
         with self.lock:
-            self.records[clip_key].update(
-                status="failed",
-                stage="failed",
-                error=f"{type(exc).__name__}: {exc}",
-                updated=now_iso(),
-            )
-        log(f"FAILED {clip_key}: {type(exc).__name__}: {exc}")
+            self.records.pop(clip_key, None)
+        for target in (job_dir,):
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+        for fpath in (archive, archive.with_suffix(".zip.part")):
+            try:
+                if fpath.is_file():
+                    fpath.unlink()
+            except OSError:
+                pass
+        if not self.args.keep_raw and src.is_dir():
+            shutil.rmtree(src, ignore_errors=True)
+        log(f"[DISCARD] {clip_key} 未通过校验，已彻底清理（当作未发生）: {type(exc).__name__}: {exc}")
         self._write_state()
 
     def _slam_worker(self, worker_id: int):
@@ -297,7 +300,7 @@ class LivePipeline:
                 )
                 self.ffs_q.put((task, src, clip_key, clip, posejob, rootout / "board.json", archive, origin, t0))
             except Exception as exc:
-                self._mark_failed(clip_key, job, exc)
+                self._mark_failed(clip_key, src, job, archive, exc)
             finally:
                 self.slam_q.task_done()
 
@@ -368,7 +371,7 @@ class LivePipeline:
                         f"释放 {freed_bytes/1024/1024:.1f} MiB，仅保留下游交付小包 {archive.name}"
                     )
             except Exception as exc:
-                self._mark_failed(clip_key, job, exc)
+                self._mark_failed(clip_key, src, job, archive, exc)
             finally:
                 self.ffs_q.task_done()
 
@@ -429,10 +432,9 @@ class LivePipeline:
                     if time.time() - last_hb >= 30:
                         with self.lock:
                             ok = sum(1 for r in self.records.values() if r.get("status") == "ok")
-                            fail = sum(1 for r in self.records.values() if r.get("status") == "failed")
                             tot = len(self.records)
                         log(
-                            f"[STATUS] total={tot} ok={ok} failed={fail} "
+                            f"[STATUS] total={tot} ok={ok} queued={tot - ok} "
                             f"slam_q={self.slam_q.qsize()} ffs_q={self.ffs_q.qsize()}"
                         )
                         last_hb = time.time()
@@ -447,9 +449,8 @@ class LivePipeline:
             self._write_state()
             with self.lock:
                 ok = sum(1 for r in self.records.values() if r.get("status") == "ok")
-                fail = sum(1 for r in self.records.values() if r.get("status") == "failed")
                 tot = len(self.records)
-            log(f"Pipeline stopped cleanly. Summary: ok={ok}, failed={fail}, total={tot}")
+            log(f"Pipeline stopped cleanly. Summary: total={tot}, ok={ok}, queued={tot - ok}")
 
 
 def main():

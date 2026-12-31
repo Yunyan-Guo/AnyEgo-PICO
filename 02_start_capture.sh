@@ -16,6 +16,7 @@
 #   --exclude-serial <序列号>  忽略指定相机序列号（可重复指定，或通过 .env 中 CAMERA_EXCLUDE_SERIALS 配置）
 #   --with-daemon              启用后台双目深度(TensorRT FFS) + ORB-SLAM3 守护进程（需在 .env 配置 BACKEND_DIR）
 #   --no-daemon                强制关闭后台守护进程，仅本地采集 + PICO 预览
+#   --board-tags     <ID列表>  在 PICO 预览 HUD 中实时预检 AprilTag 36h11（如 0,1；留空 "" 关闭）
 #   --rgb            <h264|lossless>  后台打包 RGB 编码（默认 h264）
 #   --keep-raw                 调试用：后台验完后保留原始帧（默认验完自动删原始帧与缓存）
 #   --local                    不使用 PICO，仅本机键盘 R(开录/保存) / X(放弃) / Q(退出) 采集
@@ -61,6 +62,8 @@ EXCLUDE_SERIALS=()
 RGB_MODE="h264"
 KEEP_RAW="0"
 DAEMON_MODE="auto"   # auto | on | off
+BOARD_TAGS=""
+BOARD_TAGS_SET="0"
 PICO_EXTRA=()
 
 while [ $# -gt 0 ]; do
@@ -78,6 +81,7 @@ while [ $# -gt 0 ]; do
     --keep-raw)       KEEP_RAW="1"; shift 1 ;;
     --with-daemon)    DAEMON_MODE="on"; shift 1 ;;
     --no-daemon)      DAEMON_MODE="off"; shift 1 ;;
+    --board-tags)     require_val "$1" $#; BOARD_TAGS="$2"; BOARD_TAGS_SET="1"; shift 2 ;;
     --local|--cpu|--demo|--open) PICO_EXTRA+=("$1"); shift 1 ;;
     --bind|--port)    require_val "$1" $#; PICO_EXTRA+=("$1" "$2"); shift 2 ;;
     -h|--help)        usage; exit 0 ;;
@@ -219,6 +223,11 @@ if [ "$BACKEND" = "realsense" ] || [ "$USE_DAEMON" = "1" ]; then
 fi
 if [ "$USE_DAEMON" = "1" ]; then
   CAP_ARGS+=(--daemon-enabled)
+fi
+if [ "$BOARD_TAGS_SET" = "1" ]; then
+  CAP_ARGS+=(--board-tags "$BOARD_TAGS")
+elif [ "$BACKEND" = "realsense" ] || [ "$USE_DAEMON" = "1" ]; then
+  CAP_ARGS+=(--board-tags "0,1")
 fi
 if [ -n "$DEVICE" ]; then
   CAP_ARGS+=(--device "$DEVICE")

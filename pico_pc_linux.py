@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tty
 
@@ -302,6 +303,117 @@ class PreviewEncoder:
         return b"".join(b"\x00\x00\x00\x01" + n for n in nalus)
 
 
+def _parse_tag_ids(spec: str | None) -> tuple[int, ...]:
+    if not spec:
+        return ()
+    out = []
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            val = int(part)
+            if val not in out:
+                out.append(val)
+        except ValueError:
+            pass
+    return tuple(out)
+
+
+class AprilTagPrecheck:
+    """Lightweight background AprilTag (tag36h11) visibility checker for PICO HUD."""
+
+    def __init__(self, required_ids: tuple[int, ...] = ()):
+        self.required_ids = tuple(required_ids)
+        self.enabled = bool(self.required_ids)
+        self._det = None
+        if self.enabled:
+            try:
+                opt = cv2.aruco.DetectorParameters()
+                opt.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+                opt.adaptiveThreshWinSizeMax = 47
+                opt.adaptiveThreshWinSizeStep = 8
+                opt.minMarkerPerimeterRate = 0.012
+                self._det = cv2.aruco.ArucoDetector(
+                    cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11),
+                    opt,
+                )
+            except Exception:
+                self.enabled = False
+                self._det = None
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._stop = threading.Event()
+        self._pending_gray = None
+        self._last_submit = 0.0
+        self._seen_ids: tuple[int, ...] = ()
+        self._has_result = False
+        self._thread = None
+        if self.enabled:
+            self._thread = threading.Thread(target=self._worker, name="apriltag-precheck", daemon=True)
+            self._thread.start()
+
+    def submit(self, bgr: np.ndarray, interval: float = 0.5) -> None:
+        if not self.enabled or bgr is None:
+            return
+        now = time.monotonic()
+        if now - self._last_submit < interval:
+            return
+        self._last_submit = now
+        try:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        except Exception:
+            return
+        with self._lock:
+            self._pending_gray = gray
+        self._event.set()
+
+    def _worker(self) -> None:
+        while not self._stop.is_set():
+            self._event.wait(0.5)
+            self._event.clear()
+            if self._stop.is_set():
+                return
+            with self._lock:
+                gray = self._pending_gray
+                self._pending_gray = None
+            if gray is None or self._det is None:
+                continue
+            try:
+                _, ids, _ = self._det.detectMarkers(gray)
+                seen = tuple(sorted({int(x) for x in ids.ravel()})) if ids is not None else ()
+            except Exception:
+                seen = ()
+            with self._lock:
+                self._seen_ids = seen
+                self._has_result = True
+
+    def status(self) -> tuple[bool, bool, str]:
+        """Return (has_result, all_required_visible, short_hud_text)."""
+        if not self.enabled:
+            return False, True, ""
+        with self._lock:
+            has_res = self._has_result
+            seen = self._seen_ids
+        if not has_res:
+            return False, True, "标定板检测中…"
+        seen_set = set(seen)
+        missing = [i for i in self.required_ids if i not in seen_set]
+        seen_str = ",".join(str(i) for i in seen)
+        if not missing:
+            return True, True, f"标定板✓(Tag {seen_str})"
+        miss_str = ",".join(str(i) for i in missing)
+        if seen:
+            return True, False, f"⚠缺Tag{miss_str}(仅见{seen_str})"
+        return True, False, f"⚠未见Tag{miss_str}"
+
+    def close(self) -> None:
+        self._stop.set()
+        self._event.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+
 def _env_serial_set(name: str) -> frozenset[str]:
     return frozenset(x.strip() for x in os.environ.get(name, "").split(",") if x.strip())
 
@@ -330,13 +442,9 @@ class Server:
         if self.progress_file is None and self.upload_dir is not None and self.upload_dir.parent.name == "upload":
             self.progress_file = self.upload_dir.parent.parent / "progress.json"
         self._clip_count = 0
-        self._clip_stats = dict(valid=0, verified=0, pending=0, failed=0)
+        self._clip_stats = dict(total=0, valid=0, queued=0)
         self._clip_count_at = 0.0
-        self._known_failed = None
-        self.fail_alert_at = 0.0
-        self.fail_alert_pending = False
-        self.fail_alert_reason = ""
-        self._fail_alert_shown_at = None
+        self.tag_checker = AprilTagPrecheck(_parse_tag_ids(getattr(args, "board_tags", "")))
         self.preview_index = 0
         if not self.demo:
             excluded = (
@@ -356,23 +464,10 @@ class Server:
 
     def publish_preview(self, bgr):
         self.preview_index += 1
+        interval = 1.0 if (self.cam and self.cam.state == "recording") else 0.5
+        self.tag_checker.submit(bgr, interval=interval)
         if self.cam.fps <= 35 or self.preview_index % 2 == 1:
             self.box.publish(bgr)
-
-    @staticmethod
-    def _short_fail_reason(err: str) -> str:
-        low = (err or "").lower()
-        if any(k in low for k in ("no paired board", "board", "apriltag", "co_view", "different board")):
-            return "建板失败"
-        if any(k in low for k in ("held_out", "support_plane", "align", "plane", "dz=", "coordinates")):
-            return "配准/误差超限"
-        if any(k in low for k in ("lost camera", "orb", "slam", "atlas", "track", "motion", "camera flags", "pose")):
-            return "SLAM跟踪失败"
-        if any(k in low for k in ("ffs", "disparity", "depth", "engine", "trt")):
-            return "深度推理失败"
-        if any(k in low for k in ("zip", "verify", "digest", "corrupt", "sha256")):
-            return "打包校验失败"
-        return "后台校验未通过"
 
     def task_clip_stats(self, force=False) -> dict:
         now = time.monotonic()
@@ -383,8 +478,9 @@ class Server:
             for zp in self.upload_dir.glob("*.zip"):
                 verified.add(zp.stem)
         task_keys = {self.args.output.name, self.task_name}
-        failed_map = {}
-        if self.progress_file and self.progress_file.is_file():
+        failed_names = set()
+        has_progress = bool(self.progress_file and self.progress_file.is_file())
+        if has_progress:
             try:
                 pdata = json.loads(self.progress_file.read_text("utf-8-sig"))
                 for rec in pdata.get("clips", []):
@@ -399,52 +495,34 @@ class Server:
                         continue
                     if rec_task and rec_task != "." and rec_task not in task_keys:
                         continue
-                    failed_map[rec_name] = rec
+                    failed_names.add(rec_name)
             except Exception:
                 pass
-        raw_valid = set()
+        raw_ready = set()
         if self.args.output.is_dir():
             for sf in self.args.output.glob("*/summary.json"):
                 try:
                     info = json.loads(sf.read_text("utf-8-sig"))
                     if info.get("complete") is True and info.get("capture_complete", True) is True:
                         name = sf.parent.name
-                        if name not in failed_map:
-                            raw_valid.add(name)
+                        if name not in verified and name not in failed_names:
+                            raw_ready.add(name)
                 except Exception:
                     pass
-        valid_names = verified | raw_valid
-        failed_names = set(failed_map.keys())
-        if self._known_failed is None:
-            self._known_failed = set(failed_names)
+        if self.daemon_enabled or verified or has_progress:
+            valid_cnt = len(verified)
+            queued_cnt = len(raw_ready)
         else:
-            new_failed = failed_names - self._known_failed
-            self._known_failed = set(failed_names)
-            if new_failed:
-                latest_name = max(new_failed, key=lambda k: (str(failed_map[k].get("updated") or ""), k))
-                rec = failed_map[latest_name]
-                err_text = str(rec.get("error") or "")
-                reason = self._short_fail_reason(err_text)
-                self.fail_alert_at = now
-                self.fail_alert_reason = reason
-                self.fail_alert_pending = True
-                self._fail_alert_shown_at = None
-                log(
-                    f"⚠ 后台校验失败 ({rec.get('clip', latest_name)})：{reason} — "
-                    f"已从有效计数中剔除（当前有效 {len(valid_names)} 条 / 失败 {len(failed_names)} 条），请补录！原始错误: {err_text}"
-                )
-        self._clip_count = len(valid_names)
-        self._clip_stats = dict(
-            valid=len(valid_names),
-            verified=len(verified),
-            pending=len(valid_names - verified),
-            failed=len(failed_names),
-        )
+            valid_cnt = len(raw_ready)
+            queued_cnt = 0
+        total_cnt = valid_cnt + queued_cnt
+        self._clip_count = total_cnt
+        self._clip_stats = dict(total=total_cnt, valid=valid_cnt, queued=queued_cnt)
         self._clip_count_at = now
         return self._clip_stats
 
     def task_clip_count(self, force=False) -> int:
-        return self.task_clip_stats(force=force)["valid"]
+        return self.task_clip_stats(force=force)["total"]
 
     def change(self, start):
         if not self.cam:
@@ -453,9 +531,6 @@ class Server:
             self.rec_start = time.monotonic()
             self.notice = ""
             self.notice_detail = ""
-            if self._fail_alert_shown_at is not None:
-                self.fail_alert_pending = False
-                self._fail_alert_shown_at = None
 
     def discard(self):
         if not self.cam:
@@ -482,13 +557,10 @@ class Server:
                 self.last_save = now
                 self.rec_start = None
                 st = self.task_clip_stats(force=True)
-                total = st["valid"]
-                failed_cnt = st["failed"]
-                fail_tag = f" · ⚠失败 {failed_cnt}" if failed_cnt else ""
-                count_label = f"有效 {total} 条{fail_tag}" if failed_cnt else f"现共 {total} 条"
+                cnt_summary = f"共 {st['total']} 有效 {st['valid']} 排队 {st['queued']}"
                 if getattr(cam, "last_discarded", False):
                     self.notice_flag = 3
-                    self.notice = f"已放弃本次录制 · 任务 {task} 仍为 {total} 条{fail_tag} · 按音量＋开录"
+                    self.notice = f"已放弃本次录制 · {task} {cnt_summary} · 按音量＋开录"
                     self.notice_detail = "临时文件已彻底删除（不保存，当作未发生过）"
                 else:
                     err = cam.record_error
@@ -502,9 +574,9 @@ class Server:
                     self.notice_flag = 3 if err or not count or gaps or not mp4 else 1
                     issue = "提前停录 · " if err else ("发现缺帧 · " if gaps else "")
                     self.notice = (
-                        f"{issue}已保存 {count} {unit} · 任务 {task} {count_label} · 按音量＋开录"
+                        f"{issue}已保存 {count} {unit} · {task} {cnt_summary} · 按音量＋开录"
                         if count
-                        else f"未保存画面，请检查采集主机 · 任务 {task} ({total} 条{fail_tag})"
+                        else f"未保存画面，请检查采集主机 · {task} ({cnt_summary})"
                     )
                     save_msg = (
                         f"{batch_prefix}已入队后台处理"
@@ -518,38 +590,39 @@ class Server:
                     )
                     if count and not err and info.get("capture_complete") is False:
                         self.notice_flag = 3
-                        self.notice = f"已保存 {count} 组 · IMU 或硬件时间戳异常，未计入有效数"
-                        self.notice_detail = f"任务 {task} · 有效 {total} 条{fail_tag}"
+                        self.notice = f"已保存 {count} 组 · IMU 或硬件时间戳异常，未计入"
+                        self.notice_detail = f"任务 {task} · {cnt_summary}"
             self.state = state
         stats = self.task_clip_stats()
-        total = stats["valid"]
-        failed = stats["failed"]
-        fail_paren = f"有效 {total}/⚠失败 {failed}" if failed else f"已采 {total} 条"
+        total, valid, queued = stats["total"], stats["valid"], stats["queued"]
+        cnt_text = f"共 {total} 有效 {valid} 排队 {queued}"
+        tag_has, tag_ok, tag_text = self.tag_checker.status()
         flag = 0
         mode = "流畅" if sd else "高清"
         rate = f"{self.fps:.1f} {unit}/秒" if self.fps else "测帧中"
         detail = ""
         if cam:
-            detail = f"{batch_prefix}{cam.fps} fps · {rate} · {mode}预览"
+            base_detail = f"{batch_prefix}{cam.fps} fps · {rate} · {mode}预览"
+            detail = f"{tag_text} · {base_detail}" if tag_text else base_detail
         wire_state = "saving" if state == "discarding" else state
         if state == "demo":
             title = f"串流自检 · 任务 {task} · 未录制"
             flag = 1
             detail = "Host → PICO · 顶部独立状态栏预览"
         elif state == "starting":
-            title = f"正在连接相机 · 任务 {task} ({fail_paren})"
+            title = f"正在连接相机 · {task} ({cnt_text})"
             detail = "请保持相机正常连接主机"
             flag = 3
         elif state == "recording":
             sec = int(now - (self.rec_start or now))
             title = (
-                f"● 录制中 {sec//60:02}:{sec%60:02} · 任务 {task} ({fail_paren}) · {count} {unit}"
+                f"● {sec//60:02}:{sec%60:02} · {task} ({cnt_text}) · {count} {unit}"
                 if count
-                else f"● 录制准备中 · 任务 {task} ({fail_paren})"
+                else f"● 录制准备中 · {task} ({cnt_text})"
             )
             detail = "按音量＋保存 · 按音量－放弃不保存"
-            if self.fail_alert_pending:
-                detail += f" · ⚠后台校验失败({self.fail_alert_reason})"
+            if tag_text:
+                detail += f" · {tag_text}"
             if cam and cam.depth_warning:
                 detail += " · ⚠有效深度<10%"
             flag = 2 if count else 3
@@ -563,39 +636,19 @@ class Server:
             flag = 3
         elif state == "discarding":
             title = f"正在放弃本段录制（不保存）· 任务 {task}"
-            detail = f"正在清理临时文件 · 有效仍为 {total} 条"
+            detail = f"正在清理临时文件 · {cnt_text}"
             flag = 3
         elif state != "preview":
             title = "相机中断，请查看主机终端"
             flag = 3
-        elif self.notice and now - self.last_save < 4.5 and self.last_save >= self.fail_alert_at:
+        elif self.notice and now - self.last_save < 4.5:
             title = self.notice
             if self.notice_detail:
-                detail = self.notice_detail
+                detail = f"{tag_text} · {self.notice_detail}" if tag_text else self.notice_detail
             flag = self.notice_flag
-        elif self.fail_alert_pending:
-            if self._fail_alert_shown_at is None:
-                self._fail_alert_shown_at = now
-            if now - self._fail_alert_shown_at < 8.0:
-                title = f"⚠ 后台校验失败({self.fail_alert_reason}) · 有效 {total} 条 (失败 {failed})"
-                detail = f"{batch_prefix}已从有效数剔除，请补录 · 详见 03_status.sh"
-                flag = 3
-            else:
-                self.fail_alert_pending = False
-                self._fail_alert_shown_at = None
-                title = (
-                    f"任务 {task} · 有效 {total} 条 (⚠失败 {failed}) · 未录制 · 按音量＋开录"
-                    if failed
-                    else f"任务 {task} · 已采 {total} 条 · 未录制 · 按音量＋开录"
-                )
-                flag = 0
         else:
-            title = (
-                f"任务 {task} · 有效 {total} 条 (⚠失败 {failed}) · 未录制 · 按音量＋开录"
-                if failed
-                else f"任务 {task} · 已采 {total} 条 · 未录制 · 按音量＋开录"
-            )
-            flag = 0
+            title = f"任务 {task} · {cnt_text} · 未录制 · 按音量＋开录"
+            flag = 3 if (tag_has and not tag_ok) else 0
         if cam and cam.depth_warning and state == "preview":
             detail = "⚠ 有效深度低于 10% · 请检查镜头遮挡和拍摄距离"
             if not flag:
@@ -780,12 +833,10 @@ class Server:
             self.srv = await self.listen(ctx, self.addr)
             monitor = asyncio.create_task(self.follow_network(ctx))
             st = self.task_clip_stats(force=True)
-            cnt_msg = (
-                f"有效 {st['valid']} 条，后台失败 {st['failed']} 条"
-                if st["failed"]
-                else f"已采 {st['valid']} 条"
+            log(
+                f"Camera Capture Server · {self.addr.ip}:{port} · 任务 {self.task_name} "
+                f"(共 {st['total']} 条 · 有效 {st['valid']} · 排队 {st['queued']})"
             )
-            log(f"Camera Capture Server · {self.addr.ip}:{port} · 任务 {self.task_name} ({cnt_msg})")
             log("PICO 按键：音量＋ 开录 / 结束按音量＋保存 / 按音量－放弃不保存。终端键盘：R 开始或保存，X 放弃，Q 退出。")
         if self.cam:
             self.cam.start()
@@ -858,6 +909,7 @@ class Server:
                 self.client.close()
             if self.cam:
                 await asyncio.to_thread(self.cam.close)
+            self.tag_checker.close()
 
 
 async def main():
@@ -871,7 +923,8 @@ async def main():
     p.add_argument("--batch", default="", help="Current batch name for HUD display")
     p.add_argument("--task", default="", help="Current task name for HUD display")
     p.add_argument("--upload-dir", type=Path, default=None, help="Verified upload dir for this task (for accurate clip count)")
-    p.add_argument("--progress-file", type=Path, default=None, help="Daemon progress.json for excluding failed clips and alerting")
+    p.add_argument("--progress-file", type=Path, default=None, help="Daemon progress.json path")
+    p.add_argument("--board-tags", default="", help="Comma-separated AprilTag 36h11 IDs required in preview HUD (empty to disable)")
     p.add_argument("--daemon-enabled", action="store_true", help="Indicate background processing daemon is active for HUD status")
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--serial", default=None, help="Target camera serial number")
