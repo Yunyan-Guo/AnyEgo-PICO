@@ -25,8 +25,11 @@ HERE=Path(__file__).resolve().parent
 cv2.setNumThreads(1)
 PROFILES = {
     # Target Hz -> (colour width/height, raw depth width/height)
-    30: ((1280,800),(848,480)),
+    30: ((848,480),(848,480)),
     60: ((848,480),(848,480)),
+}
+LEGACY_PROFILES = {
+    30: {((1280,800),(848,480))},
 }
 COLOR_FIELDS = ("exposure","gain","white_balance")
 COMPACT_IR = "compact_ir_v1"
@@ -206,7 +209,8 @@ def inspect(folder, *, minimum_duration=0, minimum_fps=None, fixture=False):
         raise ValueError("Invalid minimum FPS")
     rgb_size,depth_size=[(cal[k]["width"],cal[k]["height"])
                          for k in ("color_intrinsics","depth_intrinsics")]
-    if (rgb_size,depth_size)!=PROFILES[fps]:
+    allowed={PROFILES[fps]}|LEGACY_PROFILES.get(fps,set())
+    if (rgb_size,depth_size) not in allowed:
         raise ValueError(f"Unexpected RGB/depth dimensions at {fps} Hz: {rgb_size}/{depth_size}")
     skew_limit=cal["pairing"]["max_skew_ms"]
     with (folder / "frames.csv").open("r", newline="", encoding="utf-8-sig") as f:

@@ -35,7 +35,7 @@ STEREO_IR = (1, 2)
 COMPACT_PROFILE = "compact_ir_v1"
 MODES = {
     # RGB size and fixed SDK exposure (100 us), gain and white balance.
-    30: ((1280, 800), (312., 64., 5600.)),
+    30: ((848, 480), (312., 64., 5600.)),
     60: ((848, 480), (156., 96., 5600.)),
 }
 MAX_PENDING = 60  # two seconds at 30 fps, scaled for smaller 60 fps frames

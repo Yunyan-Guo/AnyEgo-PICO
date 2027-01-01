@@ -102,7 +102,7 @@ def video_metadata(rows, config, report):
 
 
 def modes(fps):
-    rgb = (848, 480) if fps == 60 else (1280, 800)
+    rgb = (848, 480)
     return {
         "RGB": (rs.stream.color, 0, *rgb, rs.format.bgr8),
         "Depth": (rs.stream.depth, 0, 848, 480, rs.format.z16),

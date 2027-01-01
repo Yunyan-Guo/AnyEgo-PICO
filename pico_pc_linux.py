@@ -323,8 +323,9 @@ def _parse_tag_ids(spec: str | None) -> tuple[int, ...]:
 class AprilTagPrecheck:
     """Lightweight background AprilTag (tag36h11) visibility checker for PICO HUD."""
 
-    def __init__(self, required_ids: tuple[int, ...] = ()):
+    def __init__(self, required_ids: tuple[int, ...] = (), mode: str = "all"):
         self.required_ids = tuple(required_ids)
+        self.mode = mode if mode in ("all", "any") else "all"
         self.enabled = bool(self.required_ids)
         self._det = None
         if self.enabled:
@@ -398,8 +399,16 @@ class AprilTagPrecheck:
         if not has_res:
             return False, True, "标定板检测中…"
         seen_set = set(seen)
-        missing = [i for i in self.required_ids if i not in seen_set]
         seen_str = ",".join(str(i) for i in seen)
+        if self.mode == "any":
+            matched = [i for i in self.required_ids if i in seen_set]
+            if matched:
+                return True, True, f"标定板✓(Tag {seen_str})"
+            req_str = "/".join(str(i) for i in self.required_ids)
+            if seen:
+                return True, False, f"⚠需Tag{req_str}(仅见{seen_str})"
+            return True, False, f"⚠未见Tag{req_str}"
+        missing = [i for i in self.required_ids if i not in seen_set]
         if not missing:
             return True, True, f"标定板✓(Tag {seen_str})"
         miss_str = ",".join(str(i) for i in missing)
@@ -444,7 +453,10 @@ class Server:
         self._clip_count = 0
         self._clip_stats = dict(total=0, valid=0, queued=0)
         self._clip_count_at = 0.0
-        self.tag_checker = AprilTagPrecheck(_parse_tag_ids(getattr(args, "board_tags", "")))
+        self.tag_checker = AprilTagPrecheck(
+            _parse_tag_ids(getattr(args, "board_tags", "")),
+            mode=getattr(args, "board_tags_mode", "all"),
+        )
         self.preview_index = 0
         if not self.demo:
             excluded = (
@@ -925,6 +937,7 @@ async def main():
     p.add_argument("--upload-dir", type=Path, default=None, help="Verified upload dir for this task (for accurate clip count)")
     p.add_argument("--progress-file", type=Path, default=None, help="Daemon progress.json path")
     p.add_argument("--board-tags", default="", help="Comma-separated AprilTag 36h11 IDs required in preview HUD (empty to disable)")
+    p.add_argument("--board-tags-mode", choices=("all", "any"), default="all", help="Require 'all' or 'any' of --board-tags to be visible in HUD")
     p.add_argument("--daemon-enabled", action="store_true", help="Indicate background processing daemon is active for HUD status")
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--serial", default=None, help="Target camera serial number")
