@@ -39,11 +39,16 @@ UPLOAD_DIR="$BATCH_BASE/$BATCH/out/upload"
 # 模式 A：若存在后台深度+SLAM 紧凑交付目录，执行后端校验 + SHA256SUMS
 if [ -d "$UPLOAD_DIR" ] && [ -f "$UPLOAD_DIR/SHA256SUMS" ]; then
   pending="0"
+  preview_cnt="0"
   if [ -d "$RAW_ROOT" ]; then
     pending="$(find "$RAW_ROOT" -maxdepth 3 -name 'summary.json' 2>/dev/null | wc -l)"
+    preview_cnt="$(find "$RAW_ROOT" -maxdepth 2 -type f -name '*.mp4' 2>/dev/null | wc -l)"
   fi
   if [ "$pending" != "0" ]; then
     echo "注意：本批次 $RAW_ROOT 中仍有 $pending 条未处理或失败的原始轨迹，请先用 03_status.sh 检查。" >&2
+  fi
+  if [ "$preview_cnt" != "0" ]; then
+    echo "提示：$RAW_ROOT 中保留有 $preview_cnt 条质检预览 MP4（仅供人工回看，无需交付下游；删某条请用 05_delete_clip.sh）。"
   fi
 
   VERIFY_SCRIPT=""

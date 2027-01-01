@@ -60,8 +60,9 @@ flowchart LR
 .
 ├── 01_pair_pico.sh                 # One-time USB pairing & PICO client installation
 ├── 02_start_capture.sh             # Main entry: Any camera + PICO wireless preview/control (+ optional daemon)
-├── 03_status.sh                    # Inspect current/specific/all batch progress & disk usage
+├── 03_status.sh                    # Inspect current/specific/all batch progress, preview MP4s & disk usage
 ├── 04_verify_batch.sh              # Pre-delivery batch verification & SHA256SUMS check
+├── 05_delete_clip.sh               # Zero-trace purge of flagged clips (upload zip, manifests, preview MP4, cache)
 ├── camera_backends.py              # BaseCameraBackend + built-in UVC/OpenCV backend + optional RealSense plugin
 ├── pico_pc_linux.py                # Linux capture server + TLS PICO streamer + top-bar HUD & AprilTag (all/any)
 ├── pico_media_linux.py             # Pure-PyAV NVIDIA NVENC (with libx264 fallback) H.264 encoder
@@ -195,7 +196,16 @@ bash ./03_status.sh --batch batch_01 # Specific batch
 bash ./03_status.sh --all            # Summary across all batches
 ```
 
-### 5. Verify Before Delivery
+### 5. Review Preview Videos & Verify Before Delivery
+After background verification completes, heavy raw frames and work caches are automatically deleted while each clip's flat preview video is retained at `batches/<batch>/raw/<task>/<clip>.mp4` for quick visual quality review (pass `--no-keep-preview` to `live_daemon.py` to disable, or `--keep-raw` to keep everything). Failed clips still purge completely including preview MP4s.
+
+If any recorded clip fails your visual review, purge it completely so it leaves zero trace anywhere (`upload/*.zip`, `index.json`, `SHA256SUMS`, `progress.json`, `work/<task>/<clip>/`, `raw/<task>/<clip>.mp4`, and live daemon / PICO HUD counts):
+```bash
+bash ./05_delete_clip.sh --batch batch_01 --list
+bash ./05_delete_clip.sh --batch batch_01 --dry-run <uid_or_clip>
+bash ./05_delete_clip.sh --batch batch_01 <uid_or_clip>
+```
+When ready to deliver:
 ```bash
 bash ./04_verify_batch.sh --batch batch_01
 ```

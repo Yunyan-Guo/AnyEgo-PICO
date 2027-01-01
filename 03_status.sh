@@ -47,11 +47,16 @@ if [ "$SHOW_ALL" = "1" ]; then
       fi
       raw_cnt="0"
       raw_sz="0"
+      mp4_cnt="0"
+      mp4_sz="0"
       if [ -d "$d/raw" ]; then
         raw_sz="$(du -sh "$d/raw" 2>/dev/null | awk '{print $1}')"
         raw_cnt="$(find "$d/raw" -maxdepth 3 -name 'summary.json' 2>/dev/null | wc -l)"
+        mp4_cnt="$(find "$d/raw" -maxdepth 2 -type f -name '*.mp4' 2>/dev/null | wc -l)"
+        mp4_sz="$(find "$d/raw" -maxdepth 2 -type f -name '*.mp4' -print0 2>/dev/null | du -ch --files0-from=- 2>/dev/null | tail -n 1 | awk '{print $1}')"
+        [ -z "$mp4_sz" ] && mp4_sz="0"
       fi
-      echo "  $b | 已保存本地轨迹: ${raw_cnt} 条 (${raw_sz}) | 后台紧凑包: ${cnt} 条 (${sz}) | 路径: $d"
+      echo "  $b | 已保存本地轨迹: ${raw_cnt} 条 (${raw_sz}) | 质检预览MP4: ${mp4_cnt} 条 (${mp4_sz}) | 后台紧凑包: ${cnt} 条 (${sz}) | 路径: $d"
     done
     if [ "$found" = "0" ]; then
       echo "尚无任何批次"
@@ -78,6 +83,12 @@ echo "--- 录制目录 ($RAW_ROOT) ---"
 if [ -d "$RAW_ROOT" ]; then
   du -sh "$RAW_ROOT" 2>/dev/null || echo "0"
   find "$RAW_ROOT" -maxdepth 2 -mindepth 2 -type d 2>/dev/null | sort || true
+  mp4_cnt="$(find "$RAW_ROOT" -maxdepth 2 -type f -name '*.mp4' 2>/dev/null | wc -l)"
+  if [ "$mp4_cnt" -gt 0 ]; then
+    mp4_sz="$(find "$RAW_ROOT" -maxdepth 2 -type f -name '*.mp4' -print0 2>/dev/null | du -ch --files0-from=- 2>/dev/null | tail -n 1 | awk '{print $1}')"
+    echo "已留存质检预览视频 (${mp4_cnt} 条, ${mp4_sz}；删某条请用 05_delete_clip.sh):"
+    find "$RAW_ROOT" -maxdepth 2 -type f -name '*.mp4' 2>/dev/null | sort
+  fi
 else
   echo "0 (目录尚未创建)"
 fi

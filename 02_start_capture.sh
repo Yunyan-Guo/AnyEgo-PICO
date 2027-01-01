@@ -24,7 +24,7 @@
 #   --board-tags     <ID列表>  在 PICO 预览 HUD 中实时预检 AprilTag 36h11（如 0,1 或 0,1,3；留空 "" 关闭）
 #   --board-tags-mode <模式>   HUD Tag 预检匹配模式：all（默认，全见）| any（任一可见）
 #   --rgb            <h264|lossless>  后台打包 RGB 编码（默认 h264）
-#   --keep-raw                 调试用：后台验完后保留原始帧（默认验完自动删原始帧与缓存）
+#   --keep-raw                 调试用：后台验完后保留全部原始帧（默认验完删重帧与缓存，仅留 raw/<task>/<clip>.mp4 质检预览）
 #   --local                    不使用 PICO，仅本机键盘 R(开录/保存) / X(放弃) / Q(退出) 采集
 #   --demo                     不接相机，发送测试彩条画面验证 PICO 无线预览与顶栏 HUD
 #   --bind           <IP>      指定主机监听 IP（默认自动检测活跃局域网网卡）
@@ -253,7 +253,7 @@ echo "  批次 (--batch)  : $BATCH"
 echo "  任务 (--task)   : $TASK"
 echo "  相机 (--backend): $BACKEND${DEVICE:+ (device=$DEVICE)} | ${FPS} fps"
 if [ "$USE_DAEMON" = "1" ]; then
-  echo "  后台处理守护    : 已启用 (交付目录: $OUT_ROOT/upload/ | 实时日志: $OUT_ROOT/live_daemon.log)"
+  echo "  后台处理守护    : 已启用 (交付目录: $OUT_ROOT/upload/ | 验完删重帧留 <clip>.mp4 预览 | 日志: $OUT_ROOT/live_daemon.log)"
 else
   echo "  后台处理守护    : 未启用（直接保存原始录制到 $RAW_ROOT/$TASK/）"
 fi

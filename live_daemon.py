@@ -342,6 +342,7 @@ class LivePipeline:
         self.loop_error: Exception | None = None
 
         self.lock = threading.Lock()
+        self.state_lock_path = self.out / ".state.lock"
         self.board_locks: dict[str, threading.Lock] = {}
         self.seen: set[str] = set()
         self.records: dict[str, dict] = {}
@@ -371,48 +372,97 @@ class LivePipeline:
 
     def _write_state(self) -> None:
         with self.lock:
-            rows = [self.records[k] for k in sorted(self.records) if self.records[k].get("status") != "failed"]
-            succeeded = [r for r in rows if r.get("status") == "ok"]
-            running = [r for r in rows if r.get("status") != "ok"]
+            self.state_lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.state_lock_path.open("a+") as state_lock_fp:
+                fcntl.flock(state_lock_fp.fileno(), fcntl.LOCK_EX)
+                try:
+                    uploads = self.out / "upload"
+                    uploads.mkdir(parents=True, exist_ok=True)
+                    stale_keys = [
+                        k
+                        for k, r in self.records.items()
+                        if r.get("status") == "ok" and r.get("file") and not (uploads / r["file"]).is_file()
+                    ]
+                    for k in stale_keys:
+                        self.records.pop(k, None)
+                        self.seen.discard(k)
 
-            io.write(
-                self.out / "progress.json",
-                dict(
-                    phase="live_pipeline",
-                    pose_backend=self.args.pose_backend,
-                    board_mode="auto" if self.args.auto_board else ("fixed" if self.is_loopmap else "orb_auto"),
-                    updated=now_iso(),
-                    total=len(rows),
-                    succeeded=len(succeeded),
-                    running=len(running),
-                    clips=rows,
-                ),
-            )
-            uploads = self.out / "upload"
-            uploads.mkdir(parents=True, exist_ok=True)
-            good = [
-                {
-                    k: v
-                    for k, v in r.items()
-                    if k in ("clip", "file", "bytes", "frames", "sha256", "ffs_valid_fraction", "held_out")
-                }
-                for r in succeeded
-                if (uploads / r.get("file", "")).is_file()
+                    rows = [self.records[k] for k in sorted(self.records) if self.records[k].get("status") != "failed"]
+                    succeeded = [r for r in rows if r.get("status") == "ok"]
+                    running = [r for r in rows if r.get("status") != "ok"]
+
+                    io.write(
+                        self.out / "progress.json",
+                        dict(
+                            phase="live_pipeline",
+                            pose_backend=self.args.pose_backend,
+                            board_mode="auto" if self.args.auto_board else ("fixed" if self.is_loopmap else "orb_auto"),
+                            updated=now_iso(),
+                            total=len(rows),
+                            succeeded=len(succeeded),
+                            running=len(running),
+                            clips=rows,
+                        ),
+                    )
+                    good = [
+                        {
+                            k: v
+                            for k, v in r.items()
+                            if k in ("clip", "file", "bytes", "frames", "sha256", "ffs_valid_fraction", "held_out")
+                        }
+                        for r in succeeded
+                        if r.get("file") and (uploads / r["file"]).is_file()
+                    ]
+                    io.write(
+                        uploads / "index.json",
+                        dict(
+                            schema=io.VERSION,
+                            requested=len(rows),
+                            succeeded=len(good),
+                            complete=(len(good) == len(rows) and len(rows) > 0),
+                            files=good,
+                        ),
+                    )
+                    sha_tmp = uploads / "SHA256SUMS.tmp"
+                    sha_tmp.write_text(
+                        "".join(r["sha256"] + "  " + r["file"] + "\n" for r in good),
+                        encoding="utf-8",
+                    )
+                    sha_tmp.replace(uploads / "SHA256SUMS")
+                finally:
+                    fcntl.flock(state_lock_fp.fileno(), fcntl.LOCK_UN)
+
+    def _reconcile_deleted_uploads(self) -> int:
+        uploads = self.out / "upload"
+        with self.lock:
+            stale = [
+                k
+                for k, r in self.records.items()
+                if r.get("status") == "ok" and r.get("file") and not (uploads / r["file"]).is_file()
             ]
-            io.write(
-                uploads / "index.json",
-                dict(
-                    schema=io.VERSION,
-                    requested=len(rows),
-                    succeeded=len(good),
-                    complete=(len(good) == len(rows) and len(rows) > 0),
-                    files=good,
-                ),
-            )
-            (uploads / "SHA256SUMS").write_text(
-                "".join(r["sha256"] + "  " + r["file"] + "\n" for r in good),
-                encoding="utf-8",
-            )
+        if not stale:
+            return 0
+        self._write_state()
+        log(f"[SYNC] Pruned {len(stale)} externally deleted clip(s) from daemon state: {', '.join(sorted(stale))}")
+        return len(stale)
+
+    def _preserve_preview_mp4(self, src: Path, archive: Path) -> Path | None:
+        preview_mp4 = src.with_name(src.name + ".mp4")
+        raw_mp4 = src / "color.mp4"
+        if raw_mp4.is_file() and raw_mp4.stat().st_size > 0:
+            raw_mp4.replace(preview_mp4)
+            return preview_mp4
+        if archive.is_file():
+            with zipfile.ZipFile(archive) as zf:
+                if "color.mp4" in zf.namelist():
+                    tmp = preview_mp4.with_name(preview_mp4.name + ".tmp")
+                    with zf.open("color.mp4") as zsrc, tmp.open("wb") as dst:
+                        shutil.copyfileobj(zsrc, dst)
+                    if tmp.stat().st_size > 0:
+                        tmp.replace(preview_mp4)
+                        return preview_mp4
+                    tmp.unlink(missing_ok=True)
+        return None
 
     def _mark_failed(self, clip_key: str, src: Path, job_dir: Path, archive: Path, exc: Exception) -> None:
         with self.lock:
@@ -425,8 +475,15 @@ class LivePipeline:
                     fpath.unlink()
             except OSError:
                 pass
-        if not self.args.keep_raw and src.is_dir():
-            shutil.rmtree(src, ignore_errors=True)
+        if not self.args.keep_raw:
+            if src.is_dir():
+                shutil.rmtree(src, ignore_errors=True)
+            for pmp4 in (src.with_name(src.name + ".mp4"), src.with_name(src.name + ".mp4.tmp")):
+                try:
+                    if pmp4.is_file():
+                        pmp4.unlink()
+                except OSError:
+                    pass
         log(f"[DISCARD] {clip_key} failed validation and was purged: {type(exc).__name__}: {exc}")
         self._write_state()
 
@@ -927,15 +984,29 @@ tmp.replace(dst)
                     f"FFS={ffs_sec}s | total={total_sec}s | valid={info['coverage_mean']*100:.1f}%"
                 )
                 if not self.args.keep_raw:
+                    kept_preview: Path | None = None
+                    if not self.args.no_keep_preview:
+                        try:
+                            kept_preview = self._preserve_preview_mp4(src, archive)
+                        except Exception as pexc:
+                            log(f"[CLEANUP] Warning: failed to keep preview MP4 for {clip_key}: {pexc}")
                     freed_bytes = 0
                     for target in (src, job):
                         if target.is_dir():
                             freed_bytes += sum(f.stat().st_size for f in target.rglob("*") if f.is_file())
                             shutil.rmtree(target)
-                    log(
-                        f"[CLEANUP] Cleaned raw frames & cache for {clip_key}, "
-                        f"freed {freed_bytes/1024/1024:.1f} MiB, kept {archive.name}"
-                    )
+                    if kept_preview is not None and kept_preview.is_file():
+                        preview_mb = kept_preview.stat().st_size / 1024 / 1024
+                        log(
+                            f"[CLEANUP] Cleaned raw frames & cache for {clip_key}, "
+                            f"freed {freed_bytes/1024/1024:.1f} MiB, "
+                            f"kept preview {kept_preview.name} ({preview_mb:.1f} MiB) and {archive.name}"
+                        )
+                    else:
+                        log(
+                            f"[CLEANUP] Cleaned raw frames & cache for {clip_key}, "
+                            f"freed {freed_bytes/1024/1024:.1f} MiB, kept {archive.name}"
+                        )
             except Exception as exc:
                 self._mark_failed(clip_key, src, job, archive, exc)
             finally:
@@ -1003,7 +1074,7 @@ tmp.replace(dst)
             f"ffs={'legacy-b1' if self.args.legacy_ffs else f'2stream-async-fp32({self.args.ffs_streams}s)'} | "
             f"raw={self.raw} | out={self.out} | pose_workers={self.args.pose_workers} | "
             f"prep_workers={self.args.prep_workers} | rgb={self.args.rgb} | "
-            f"auto_cleanup={not self.args.keep_raw} | once={self.args.once}"
+            f"auto_cleanup={not self.args.keep_raw} | keep_preview={not self.args.keep_raw and not self.args.no_keep_preview} | once={self.args.once}"
         )
 
         def handle_sig(signum, frame):
@@ -1022,6 +1093,7 @@ tmp.replace(dst)
                 last_hb = time.time()
                 while not self.stop_event.is_set():
                     self.scan_once()
+                    self._reconcile_deleted_uploads()
                     if time.time() - last_hb >= 30:
                         with self.lock:
                             ok = sum(1 for r in self.records.values() if r.get("status") == "ok")
@@ -1105,7 +1177,8 @@ def main() -> None:
     p.add_argument("--pose-workers", "--slam-workers", dest="pose_workers", type=int, default=2)
     p.add_argument("--prep-workers", type=int, default=int(os.environ.get("PREP_WORKERS", "12")))
     p.add_argument("--poll-sec", type=float, default=3.0)
-    p.add_argument("--keep-raw", action="store_true", help="Keep raw capture frames & work cache after verify (default: auto-delete)")
+    p.add_argument("--keep-raw", action="store_true", help="Keep raw capture frames & work cache after verify (default: auto-delete heavy frames, keep preview .mp4)")
+    p.add_argument("--no-keep-preview", action="store_true", help="Also delete preview color.mp4 from raw/ on auto-cleanup")
     p.add_argument("--once", action="store_true", help="Process all currently ready clips and exit")
     args = p.parse_args()
     io_use_fast = not args.legacy_ffs
